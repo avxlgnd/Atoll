@@ -126,6 +126,13 @@ struct MessagesCallsSettings: View {
                         toolMessage = "WhatsApp database report copied to the clipboard (it lists file locations and column names only, no messages)."
                     }
 
+                    Button("Copy a notification records report") {
+                        let report = NotificationCenterDatabase.diagnosticReport()
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(report, forType: .string)
+                        toolMessage = "Notification records report copied to the clipboard (names and texts are masked)."
+                    }
+
                     if let toolMessage {
                         Text(toolMessage)
                             .font(.caption)

@@ -107,6 +107,13 @@ class LockScreenPanelManager {
             return
         }
 
+        // Nothing playing: no widget, whether or not the now playing app is open.
+        guard isMusicActive else {
+            print("[\(timestamp())] LockScreenPanelManager: no now playing activity, hiding widget")
+            hidePanel()
+            return
+        }
+
         guard let screen = currentScreen() else {
             print("[\(timestamp())] LockScreenPanelManager: no main screen available")
             return
@@ -277,11 +284,32 @@ class LockScreenPanelManager {
         print("[\(timestamp())] LockScreenPanelManager: realigned window due to \(reason)")
     }
 
+    /// Music is "active" while it is playing, and for the short pause grace period the music
+    /// manager already uses before it goes idle.
+    private var isMusicActive: Bool {
+        let music = MusicManager.shared
+        return music.isPlaying || !music.isPlayerIdle
+    }
+
     private func observeDefaultChanges() {
         Defaults.publisher(.lockScreenMusicPanelWidth)
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.applyOffsetAdjustment(animated: true)
+            }
+            .store(in: &cancellables)
+
+        // While the screen is locked, the widget appears when music starts and goes away when it stops.
+        Publishers.CombineLatest(MusicManager.shared.$isPlaying, MusicManager.shared.$isPlayerIdle)
+            .map { isPlaying, isIdle in isPlaying || !isIdle }
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] active in
+                guard let self,
+                      LockScreenManager.shared.isLocked,
+                      Defaults[.enableLockScreenMediaWidget]
+                else { return }
+                if active { self.showPanel() } else { self.hidePanel() }
             }
             .store(in: &cancellables)
     }
