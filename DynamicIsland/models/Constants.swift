@@ -927,6 +927,8 @@ extension Defaults.Keys {
     static let messageBannerInNotch = Key<Bool>("messageBannerInNotch", default: true)
     /// Stay quiet while a Focus (including Do Not Disturb) is on.
     static let respectFocusMode = Key<Bool>("respectFocusMode", default: true)
+    /// Do not show notifications from chats that are muted in the source app.
+    static let skipMutedChats = Key<Bool>("skipMutedChats", default: true)
     /// Automatic update checks use the original developer's update feed, so they are off by default.
     static let updateChecksEnabled = Key<Bool>("updateChecksEnabled", default: false)
     /// Play the welcome sound together with the hello animation.

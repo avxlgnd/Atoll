@@ -46,6 +46,8 @@ final class MessageBannerModel: ObservableObject {
         didSet { MessageNotificationManager.shared.updateTracked(trackedIDs) }
     }
     @Published var activeCall: IncomingCall?
+    /// A call whose banner was closed with the X: it stays closed until that call is over.
+    private var dismissedCallKey: String?
     @Published var replyingTo: String?
     @Published var replyText = ""
     @Published var isVisible = false
@@ -118,6 +120,7 @@ final class MessageBannerModel: ObservableObject {
     /// Called by the call monitor: a ringing call (nil when the call banner is gone).
     func updateCall(_ call: IncomingCall?) {
         if let call {
+            if call.key == dismissedCallKey { return }
             let isNew = activeCall?.key != call.key
             activeCall = call
             if isNew {
@@ -125,10 +128,31 @@ final class MessageBannerModel: ObservableObject {
                 replyingTo = nil
                 presentBanner()
             }
-        } else if activeCall != nil {
-            activeCall = nil
-            if conversations.isEmpty { dismissAll() } else { scheduleDismiss(after: 4) }
+        } else {
+            dismissedCallKey = nil
+            if activeCall != nil {
+                activeCall = nil
+                if conversations.isEmpty { dismissAll() } else { scheduleDismiss(after: 4) }
+            }
         }
+    }
+
+    /// Clears one conversation from the banner (the X button).
+    func dismissConversation(_ id: String) {
+        conversations.removeAll { $0.id == id }
+        if replyingTo == id { replyingTo = nil }
+        if conversations.isEmpty && activeCall == nil {
+            dismissAll()
+        } else {
+            scheduleDismiss(after: 4)
+        }
+    }
+
+    /// Closes the call banner without answering or declining (the call keeps ringing in macOS).
+    func dismissCallBanner() {
+        if let call = activeCall { dismissedCallKey = call.key }
+        activeCall = nil
+        if conversations.isEmpty { dismissAll() }
     }
 
     func answerCall() {

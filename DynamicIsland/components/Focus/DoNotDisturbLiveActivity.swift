@@ -323,13 +323,13 @@ struct DoNotDisturbLiveActivity: View {
     // MARK: - State transitions
 
     private func handleInitialState() {
-        if manager.isDoNotDisturbActive {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                isExpanded = true
-            }
-            if focusToastMode {
-                scheduleTransientCollapse()
-            }
+        guard manager.isDoNotDisturbActive else { return }
+        // The brief toast is for the moment a Focus is turned on or off (that is handled by the change
+        // handlers below). This runs every time the view is mounted again, for example when the notch
+        // comes back after leaving full screen, so it must not show the toast again.
+        if focusToastMode { return }
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            isExpanded = true
         }
     }
 

@@ -108,6 +108,17 @@ struct MessageBannerContent: View {
                     Text(timeText(convo.latest?.date))
                         .font(.system(size: 12))
                         .foregroundStyle(Color.white.opacity(0.55))
+                    Button {
+                        model.dismissConversation(convo.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .frame(width: 20, height: 20)
+                            .background(Color.white.opacity(0.14), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear")
                 }
                 HStack(spacing: 8) {
                     if let thumbnail = convo.latest?.thumbnail {
@@ -180,6 +191,18 @@ struct MessageBannerContent: View {
             }
 
             Spacer()
+
+            Button {
+                model.dismissCallBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(.white.opacity(0.85))
+                    .frame(width: 22, height: 22)
+                    .background(Color.white.opacity(0.14), in: Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Hide")
 
             Button {
                 model.declineCall()

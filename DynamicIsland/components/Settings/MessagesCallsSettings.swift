@@ -82,6 +82,9 @@ struct MessagesCallsSettings: View {
                     Defaults.Toggle(key: .respectFocusMode) {
                         Text("Stay quiet during Focus / Do Not Disturb")
                     }
+                    Defaults.Toggle(key: .skipMutedChats) {
+                        Text("Hide notifications from muted chats")
+                    }
                     HStack {
                         Text("Focus")
                         Spacer()
@@ -91,7 +94,7 @@ struct MessagesCallsSettings: View {
                 } header: {
                     Text("Behavior")
                 } footer: {
-                    Text("While a Focus is on, messages are silenced completely (the exceptions you set in that Focus are not applied yet). Calls follow your Focus automatically, because macOS only shows a call banner when your Focus allows it. Muted chats are not detected yet.")
+                    Text("While a Focus is on, messages are silenced completely (the exceptions you set in that Focus are not applied yet). Calls follow your Focus automatically, because macOS only shows a call banner when your Focus allows it. WhatsApp chats and groups you muted are skipped, when WhatsApp's data shows the mute. Muted Messages conversations are not detected yet.")
                 }
 
                 Section {
@@ -119,18 +122,12 @@ struct MessagesCallsSettings: View {
                         }
                     }
 
-                    Button("Copy a WhatsApp database report") {
+                    Button("Copy WhatsApp troubleshooting report") {
                         let report = WhatsAppDatabaseReader.diagnosticReport()
+                            + "\n\n" + NotificationCenterDatabase.diagnosticReport()
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(report, forType: .string)
-                        toolMessage = "WhatsApp database report copied to the clipboard (it lists file locations and column names only, no messages)."
-                    }
-
-                    Button("Copy a notification records report") {
-                        let report = NotificationCenterDatabase.diagnosticReport()
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(report, forType: .string)
-                        toolMessage = "Notification records report copied to the clipboard (names and texts are masked)."
+                        toolMessage = "Report copied to the clipboard. Names and texts in it are masked; it lists file locations, column names and counts."
                     }
 
                     if let toolMessage {

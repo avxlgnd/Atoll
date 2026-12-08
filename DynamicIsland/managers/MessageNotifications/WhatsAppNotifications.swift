@@ -13,6 +13,8 @@ import Defaults
 import Foundation
 import SQLite3
 
+private let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
 enum WhatsAppDatabaseError: Error {
     case notFound
     case accessDenied
@@ -24,6 +26,18 @@ final class WhatsAppDatabaseReader {
     private var db: OpaquePointer?
     private(set) var path: String?
     private var columns: [String: Set<String>] = [:]
+    private var nameCache: [String: String] = [:]
+    private var missCache: [String: Date] = [:]
+    private var muteSources: [MuteSource]?
+    private var muteCache: [String: (muted: Bool, checked: Date)] = [:]
+
+    /// A column somewhere in WhatsApp's database that records whether a chat is muted.
+    struct MuteSource {
+        let table: String
+        let column: String
+        let key: String
+        let keyIsText: Bool
+    }
 
     deinit {
         if let db { sqlite3_close(db) }
@@ -142,6 +156,7 @@ final class WhatsAppDatabaseReader {
         let plan = queryPlan(whereClause: "m.Z_PK > ?1 AND m.ZISFROMME = 0", order: "m.Z_PK ASC", limit: 25)
 
         var messages: [IncomingMessage] = []
+        var chatRefs: [Int64: (jid: String?, pk: Int64?)] = [:]
         let baseDirectory = path.map { ($0 as NSString).deletingLastPathComponent } ?? ""
 
         try query(plan.sql, bind: { stmt in
@@ -164,6 +179,7 @@ final class WhatsAppDatabaseReader {
 
             // Status updates are not messages.
             if chatJID == "status@broadcast" || fromJID == "status@broadcast" { return }
+            chatRefs[id] = (chatJID, sessionPK)
 
             let isGroup = chatJID?.hasSuffix("@g.us") ?? false
             var thumbnail: NSImage?
@@ -212,7 +228,7 @@ final class WhatsAppDatabaseReader {
                 chatGUID: "wa:" + chatKey,
                 chatName: isGroup ? title : nil,
                 isGroup: isGroup,
-                senderID: senderJID?.split(separator: "@").first.map(String.init) ?? "WhatsApp",
+                senderID: senderJID ?? "WhatsApp",
                 senderName: sender,
                 senderPhoto: nil,
                 text: text,
@@ -222,7 +238,231 @@ final class WhatsAppDatabaseReader {
                 source: .whatsApp
             ))
         })
+
+        // Chats muted in WhatsApp stay quiet here too.
+        if Defaults[.skipMutedChats] {
+            messages.removeAll { message in
+                let ref = chatRefs[message.id]
+                return isChatMuted(jid: ref?.jid, sessionPK: ref?.pk)
+            }
+        }
+
+        // No name in the usual places: look through every table for one that mentions this id.
+        let placeholders: Set<String> = ["Group member", "WhatsApp contact", "WhatsApp"]
+        for index in messages.indices {
+            let message = messages[index]
+            guard placeholders.contains(message.senderName) || message.senderName.hasPrefix("+"),
+                  message.senderID.contains("@"),
+                  let name = discoverName(forJID: message.senderID)
+            else { continue }
+            messages[index].senderName = name
+        }
         return messages
+    }
+
+    // MARK: - Muted chats
+
+    private func tableInfo(_ table: String) throws -> [(name: String, type: String)] {
+        var result: [(name: String, type: String)] = []
+        try query("PRAGMA table_info(\"\(table)\")") { stmt in
+            if let name = Self.text(stmt, 1) { result.append((name, Self.text(stmt, 2) ?? "")) }
+        }
+        return result
+    }
+
+    /// Finds every column whose name mentions "mute" and how to match it to a chat.
+    private func discoverMuteSources() -> [MuteSource] {
+        var sources: [MuteSource] = []
+        guard let tables = try? allTableNames() else { return [] }
+        for table in tables where !table.hasPrefix("Z_") {
+            guard let info = try? tableInfo(table) else { continue }
+            let muteColumns = info.filter { $0.name.uppercased().contains("MUTE") }
+            guard !muteColumns.isEmpty else { continue }
+
+            var keys: [(name: String, isText: Bool)] = []
+            if table == "ZWACHATSESSION" { keys.append(("Z_PK", false)) }
+            for column in info {
+                let name = column.name.uppercased()
+                let type = column.type.uppercased()
+                let isText = type.contains("CHAR") || type.contains("TEXT")
+                if name.contains("JID"), isText {
+                    keys.append((column.name, true))
+                } else if name.contains("CHATSESSION") || name == "ZCHAT" || name == "ZSESSION", !isText {
+                    keys.append((column.name, false))
+                }
+            }
+            for mute in muteColumns {
+                for key in keys {
+                    sources.append(MuteSource(table: table, column: mute.name, key: key.name, keyIsText: key.isText))
+                }
+            }
+        }
+        return sources
+    }
+
+    /// True when WhatsApp's data says this chat is muted. Unknown (no mute data) counts as not muted.
+    func isChatMuted(jid: String?, sessionPK: Int64?) -> Bool {
+        let cacheKey = "\(jid ?? "")|\(sessionPK.map(String.init) ?? "")"
+        if let cached = muteCache[cacheKey], Date().timeIntervalSince(cached.checked) < 60 { return cached.muted }
+
+        if muteSources == nil { muteSources = discoverMuteSources() }
+        var muted = false
+        for source in muteSources ?? [] {
+            if source.keyIsText, jid == nil { continue }
+            if !source.keyIsText, sessionPK == nil { continue }
+            let sql = "SELECT \"\(source.column)\" FROM \"\(source.table)\" WHERE \"\(source.key)\" = ?1 LIMIT 1"
+            try? query(sql, bind: { stmt in
+                if source.keyIsText, let jid {
+                    sqlite3_bind_text(stmt, 1, jid, -1, sqliteTransient)
+                } else if let sessionPK {
+                    sqlite3_bind_int64(stmt, 1, sessionPK)
+                }
+            }, row: { stmt in
+                if Self.valueMeansMuted(stmt, column: source.column) { muted = true }
+            })
+            if muted { break }
+        }
+        muteCache[cacheKey] = (muted, Date())
+        return muted
+    }
+
+    /// Mute columns hold either a flag (1 = muted) or the moment the mute ends, in Unix time or
+    /// in Apple's reference time; "forever" is often a very large number or -1.
+    private static func valueMeansMuted(_ stmt: OpaquePointer, column: String) -> Bool {
+        guard sqlite3_column_type(stmt, 0) != SQLITE_NULL, sqlite3_column_type(stmt, 0) != SQLITE_TEXT else { return false }
+        let value = sqlite3_column_double(stmt, 0)
+        let name = column.uppercased()
+        let isEndTime = ["UNTIL", "EXPIR", "END", "TIME", "DATE"].contains { name.contains($0) }
+        if value == -1 { return true }
+        if value <= 0 { return false }
+        guard isEndTime else { return value != 0 }
+        if value > 1_000_000_000 { return value > Date().timeIntervalSince1970 }
+        return value > Date().timeIntervalSinceReferenceDate
+    }
+
+    /// Where mute information was found, and whether the newest chat counts as muted (for troubleshooting).
+    func muteReport() -> String {
+        let sources = muteSources ?? discoverMuteSources()
+        muteSources = sources
+        var out = "\nMute information in WhatsApp's database:\n"
+        if sources.isEmpty {
+            out += "  (no column with 'mute' in its name was found, so muted chats cannot be detected)\n"
+            return out
+        }
+        for source in sources {
+            out += "  \(source.table).\(source.column) matched by \(source.key)\n"
+        }
+        return out
+    }
+
+    // MARK: - Finding a name anywhere in the database
+
+    private static let skippedTables: Set<String> = [
+        "ZWAMESSAGE", "ZWAMEDIAITEM", "ZWAMESSAGEINFO", "ZWAPROFILEPICTUREITEM",
+        "Z_PRIMARYKEY", "Z_METADATA", "Z_MODELCACHE"
+    ]
+
+    private func allTableNames() throws -> [String] {
+        var names: [String] = []
+        try query("SELECT name FROM sqlite_master WHERE type='table'") { stmt in
+            if let name = Self.text(stmt, 0), !name.hasPrefix("sqlite_") { names.append(name) }
+        }
+        return names
+    }
+
+    private func listTables() throws -> [String] {
+        try allTableNames().filter { !Self.skippedTables.contains($0) }
+    }
+
+    private func textColumns(of table: String) throws -> [String] {
+        var names: [String] = []
+        try query("PRAGMA table_info(\"\(table)\")") { stmt in
+            let type = (Self.text(stmt, 2) ?? "").uppercased()
+            if type.contains("CHAR") || type.contains("TEXT"), let name = Self.text(stmt, 1) { names.append(name) }
+        }
+        return names
+    }
+
+    /// Searches every table (except the big message tables) for rows that mention this id,
+    /// and returns the first value in such a row that looks like a person's name.
+    func discoverName(forJID jid: String) -> String? {
+        if let hit = nameCache[jid] { return hit }
+        if let missed = missCache[jid], Date().timeIntervalSince(missed) < 120 { return nil }
+
+        let digits = jid.split(separator: "@").first.map(String.init) ?? jid
+        guard digits.count >= 5 else { return nil }
+
+        var found: String?
+        if let tables = try? listTables() {
+            search: for table in tables {
+                guard let cols = try? textColumns(of: table), !cols.isEmpty else { continue }
+                let quoted = cols.map { "\"\($0)\"" }
+                let columnList = quoted.joined(separator: ", ")
+                for column in quoted {
+                    let sql = "SELECT \(columnList) FROM \"\(table)\" WHERE \(column) = ?1 OR \(column) LIKE ?2 LIMIT 5"
+                    try? query(sql, bind: { stmt in
+                        sqlite3_bind_text(stmt, 1, jid, -1, sqliteTransient)
+                        sqlite3_bind_text(stmt, 2, digits + "@%", -1, sqliteTransient)
+                    }, row: { stmt in
+                        guard found == nil else { return }
+                        for index in 0..<Int32(cols.count) {
+                            if let value = Self.text(stmt, index), Self.looksLikeName(value, notEqualTo: digits) {
+                                found = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                                return
+                            }
+                        }
+                    })
+                    if found != nil { break search }
+                }
+            }
+        }
+
+        if let found {
+            nameCache[jid] = found
+        } else {
+            missCache[jid] = Date()
+        }
+        return found
+    }
+
+    /// A value that reads like a person's name: letters, not an id, a number, a path or encoded data.
+    static func looksLikeName(_ value: String, notEqualTo digits: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (2...50).contains(trimmed.count), trimmed != digits else { return false }
+        guard trimmed.contains(where: { $0.isLetter }) else { return false }
+        guard !trimmed.contains("@"), !trimmed.contains("/"), !trimmed.contains("\n"),
+              !trimmed.lowercased().hasPrefix("http"), !looksLikeEncodedID(trimmed)
+        else { return false }
+        guard !trimmed.allSatisfy({ $0.isNumber || $0 == "+" || $0 == " " }) else { return false }
+        return trimmed.split(separator: " ").count <= 6
+    }
+
+    /// Which tables and columns mention this id (counts only, no values), for troubleshooting.
+    func crossReference(forJID jid: String) -> String {
+        let digits = jid.split(separator: "@").first.map(String.init) ?? jid
+        var out = "Where the first sample's sender id appears (table.column: rows):\n"
+        guard let allTables = try? allTableNames() else { return out + "  (could not list tables)\n" }
+
+        var hits = 0
+        for table in allTables where !table.hasPrefix("Z_") {
+            guard let cols = try? textColumns(of: table) else { continue }
+            for column in cols {
+                var count: Int64 = 0
+                try? query("SELECT COUNT(*) FROM \"\(table)\" WHERE \"\(column)\" = ?1 OR \"\(column)\" LIKE ?2", bind: { stmt in
+                    sqlite3_bind_text(stmt, 1, jid, -1, sqliteTransient)
+                    sqlite3_bind_text(stmt, 2, digits + "@%", -1, sqliteTransient)
+                }, row: { stmt in
+                    count = sqlite3_column_int64(stmt, 0)
+                })
+                if count > 0 {
+                    hits += 1
+                    let other = ((try? textColumns(of: table)) ?? []).filter { $0 != column }.joined(separator: ", ")
+                    out += "  \(table).\(column): \(count) (other text columns: \(other))\n"
+                }
+            }
+        }
+        if hits == 0 { out += "  (nowhere)\n" }
+        return out
     }
 
     /// A readable stand-in when WhatsApp has no name for someone: their phone number,
@@ -254,6 +494,8 @@ final class WhatsAppDatabaseReader {
             }
             out += "Latest message id: \((try? reader.latestPK()) ?? -1)\n"
             out += reader.maskedSamples()
+            out += reader.muteReport()
+            if let jid = reader.newestSenderJID() { out += "\n" + reader.crossReference(forJID: jid) }
         } catch {
             out += "\nCould not open: \(error)\n"
         }
@@ -297,6 +539,16 @@ final class WhatsAppDatabaseReader {
             out += "  (could not read samples: \(error))\n"
         }
         return out
+    }
+
+    /// The sender id of the newest incoming message (group member when it is a group).
+    func newestSenderJID() -> String? {
+        let plan = queryPlan(whereClause: "m.ZISFROMME = 0", order: "m.Z_PK DESC", limit: 1)
+        var jid: String?
+        try? query(plan.sql, row: { stmt in
+            jid = Self.text(stmt, 8) ?? Self.text(stmt, 12) ?? Self.text(stmt, 5)
+        })
+        return jid
     }
 
     private static func mask(_ value: String?) -> String {
