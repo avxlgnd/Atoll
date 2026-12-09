@@ -236,24 +236,6 @@ struct DynamicIslandHeader: View {
                     }
                 }
 
-                // Minimalistic UI hides the other buttons; keep a way into Settings.
-                if vm.notchState == .open && enableMinimalisticUI {
-                    Button(action: {
-                        SettingsWindowController.shared.showWindow()
-                    }) {
-                        Capsule()
-                            .fill(.black)
-                            .frame(width: 30, height: 30)
-                            .overlay {
-                                Image(systemName: "gear")
-                                    .foregroundColor(.white)
-                                    .padding()
-                                    .imageScale(.medium)
-                            }
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                }
-
                 if vm.notchState == .open && showBatteryIndicator {
                     if enableMinimalisticUI {
                         // In minimalistic notch mode, show the battery pill only when

@@ -1232,6 +1232,11 @@ struct GeneralSettings: View {
             gestureControls()
         }
         .toolbar {
+            Button("Restart app") {
+                AppRestarter.restart()
+            }
+            .controlSize(.extraLarge)
+
             Button("Quit app") {
                 NSApp.terminate(self)
             }
