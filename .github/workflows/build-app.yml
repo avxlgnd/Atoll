@@ -2,10 +2,19 @@ name: Build Atoll app
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Which kind of Mac to build on (try another if one is stuck in the queue)"
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
+          - macos-15-intel
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner }}
 
     steps:
       - name: Checkout
